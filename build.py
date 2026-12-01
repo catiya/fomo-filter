@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""FOMO Filter builder: fetches Santa Cruz County events from Good Times and
-Eventbrite and writes the website into ./site (index.html + events.json).
+"""FOMO Filter builder: fetches Santa Cruz County events from Good Times
+(goodtimes.sc) and writes the website into ./site (index.html + events.json).
 
 Run by GitHub Actions every morning. To try it locally:
     python3 build.py && open site/index.html   (needs a local web server, see README)
@@ -9,14 +9,11 @@ Uses only the Python standard library.
 """
 from __future__ import annotations
 
-import concurrent.futures as cf
 import datetime as dt
 import json
 import os
 import re
 import sys
-import time
-import urllib.error
 import urllib.request
 from zoneinfo import ZoneInfo
 
@@ -28,10 +25,6 @@ TOWNS = [
     # "Felton", "Ben Lomond", "Boulder Creek", "La Selva Beach", "Corralitos",
 ]
 DAYS_AHEAD = 90  # how far ahead the daily job fetches; the page filters by date
-
-# Eventbrite location pages to read, and how many result pages each (20/page).
-EVENTBRITE_PLACES = ["ca--santa-cruz", "ca--watsonville", "ca--scotts-valley"]
-EVENTBRITE_PAGES = 8
 
 # Good Times (goodtimes.sc) calendar runs on CitySpark.
 CITYSPARK_SLUG = "GoodTimesSantaCruz"
@@ -48,12 +41,6 @@ TOWN_SET = {t.lower() for t in TOWNS}
 
 def log(msg: str) -> None:
     print(msg, flush=True)
-
-
-def http_get(url: str, timeout: int = 30) -> str:
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "en-US"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read().decode("utf-8", "replace")
 
 
 def http_post_json(url: str, body: dict, timeout: int = 30):
@@ -132,102 +119,11 @@ def fetch_goodtimes(start: dt.datetime, end: dt.datetime) -> list[dict]:
                 "host": cityspark_host(e),
                 "description": (e.get("Summary") or e.get("Description") or "").strip(),
                 "links": [{"label": "Good Times", "url": link}] + [
-                    {"label": "Event site", "url": l["url"]} for l in (e.get("Links") or [])[:1]
-                    if (l.get("url") or "").startswith("http") and "eventbrite.com" not in l["url"]],
+                    {"label": "Eventbrite" if "eventbrite." in l["url"] else "Event site", "url": l["url"]}
+                    for l in (e.get("Links") or [])[:1] if (l.get("url") or "").startswith("http")],
                 "sources": ["Good Times"],
             })
     log(f"  Good Times: {len(out)} events in your towns")
-    return out
-
-
-# ------------------------------------------------------------- Eventbrite --
-def eb_page(place: str, page: int) -> list[dict]:
-    url = f"https://www.eventbrite.com/d/{place}/all-events/" + (f"?page={page}" if page > 1 else "")
-    for attempt in range(4):  # Eventbrite often returns an empty page; retry
-        try:
-            h = http_get(url, timeout=40)
-            i = h.find("window.__SERVER_DATA__ = ")
-            if i >= 0:
-                data, _ = json.JSONDecoder().raw_decode(h[i + 25:])
-                ev = (data.get("search_data") or {}).get("events") or {}
-                res = ev.get("results") if isinstance(ev, dict) else None
-                if res:
-                    return res
-        except (urllib.error.URLError, ValueError, TimeoutError, OSError):
-            pass
-        time.sleep(1.5 * (attempt + 1))
-    return []
-
-
-def eb_organizer(url: str) -> str:
-    try:
-        h = http_get(url, timeout=25)
-    except Exception:
-        return ""
-    for m in re.finditer(r'<script[^>]*ld\+json[^>]*>(.*?)</script>', h, re.S):
-        try:
-            d = json.loads(m.group(1))
-        except ValueError:
-            continue
-        for x in d if isinstance(d, list) else [d]:
-            if isinstance(x, dict) and "Event" in str(x.get("@type")):
-                org = x.get("organizer")
-                if isinstance(org, list):
-                    org = org[0] if org else None
-                if isinstance(org, dict) and org.get("name"):
-                    return org["name"].strip()
-    return ""
-
-
-def fetch_eventbrite(start: dt.datetime, end: dt.datetime, cache: dict) -> list[dict]:
-    jobs = [(p, n) for p in EVENTBRITE_PLACES for n in range(1, EVENTBRITE_PAGES + 1)]
-    raw: dict[str, dict] = {}
-    done = 0
-    with cf.ThreadPoolExecutor(6) as pool:
-        for res in pool.map(lambda j: eb_page(*j), jobs):
-            done += 1
-            for e in res:
-                raw[str(e.get("id"))] = e
-            print(f"\r  Eventbrite: read {done}/{len(jobs)} pages, {len(raw)} events seen", end="", flush=True)
-    print()
-    out = []
-    for e in raw.values():
-        if e.get("is_online_event") or e.get("is_cancelled"):
-            continue
-        v = e.get("primary_venue") or {}
-        a = v.get("address") or {}
-        if not town_ok(a.get("city")):
-            continue
-        tz = ZoneInfo(e.get("timezone") or "America/Los_Angeles")
-        try:
-            s = dt.datetime.strptime(f"{e['start_date']} {e.get('start_time') or '00:00'}", "%Y-%m-%d %H:%M").replace(tzinfo=tz)
-        except (KeyError, ValueError):
-            continue
-        if not (start <= s <= end):
-            continue
-        en = None
-        if e.get("end_date") and e.get("end_time"):
-            en = dt.datetime.strptime(f"{e['end_date']} {e['end_time']}", "%Y-%m-%d %H:%M").replace(tzinfo=tz)
-        out.append({
-            "id": f"eb-{e['id']}", "name": (e.get("name") or "").strip(),
-            "allDay": False, "start": iso_utc(s), "end": iso_utc(en) if en and en > s else None,
-            "venue": (v.get("name") or "").strip(),
-            "address": a.get("localized_address_display") or "", "town": a.get("city"),
-            "host": "", "description": (e.get("summary") or "").strip(),
-            "links": [{"label": "Eventbrite", "url": e.get("url")}], "sources": ["Eventbrite"],
-            "_url": e.get("url"),
-        })
-    hosts = cache.setdefault("eb_hosts", {})
-    need = [x for x in out if x["id"] not in hosts]
-    if need:
-        log(f"  Eventbrite: looking up hosts for {len(need)} events")
-        with cf.ThreadPoolExecutor(6) as pool:
-            for x, h in zip(need, pool.map(lambda x: eb_organizer(x["_url"]), need)):
-                hosts[x["id"]] = h
-    for x in out:
-        x["host"] = hosts.get(x["id"], "")
-        x.pop("_url", None)
-    log(f"  Eventbrite: {len(out)} events in your towns")
     return out
 
 
@@ -268,8 +164,7 @@ def main() -> None:
     log(f"Fetching events {start:%b %-d} to {end:%b %-d, %Y} in: {', '.join(TOWNS)}")
 
     events, warnings, counts = [], [], {}
-    for name, fn in (("Good Times", lambda: fetch_goodtimes(start, end)),
-                     ("Eventbrite", lambda: fetch_eventbrite(start, end, {}))):
+    for name, fn in (("Good Times", lambda: fetch_goodtimes(start, end)),):
         try:
             found = fn()
             counts[name] = len(found)
